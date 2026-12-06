@@ -23,6 +23,7 @@ interface ScheduleSnapshot {
     extraTimeUsed: number;
     timerId: string | null;
     revision: number;
+    sessionId: string;
     completedAt: number | null;
 }
 
@@ -40,6 +41,8 @@ export default function ExternalTimerDisplay() {
     const [completedAt, setCompletedAt] = useState<number | null>(null);
     const activeTimerId = useRef<string | null>(null);
     const latestRevision = useRef(0);
+    const currentSession = useRef<string | null>(null);
+    const replacedSessions = useRef(new Set<string>());
     const latestTicks = useRef(new Map<string, { seconds: number; completedAt: number | null }>());
 
     // Listen for timer-update events (same as main window)
@@ -93,6 +96,12 @@ export default function ExternalTimerDisplay() {
             const unlistenFn = await listen<ScheduleSnapshot>("schedule-update", (event) => {
                 if (!isMounted) return;
                 const payload = event.payload;
+                if (replacedSessions.current.has(payload.sessionId)) return;
+                if (currentSession.current !== payload.sessionId) {
+                    if (currentSession.current !== null) replacedSessions.current.add(currentSession.current);
+                    currentSession.current = payload.sessionId;
+                    latestRevision.current = 0;
+                }
                 if (payload.revision <= latestRevision.current) return;
                 latestRevision.current = payload.revision;
                 activeTimerId.current = payload.timerId;

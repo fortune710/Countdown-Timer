@@ -64,10 +64,11 @@ function App() {
   const externalSnapshot = useRef({ schedules, currentEventIndex, timeLeft, isRunning, isTimeUp, extraTimeUsed, timerId, completedAt });
   externalSnapshot.current = { schedules, currentEventIndex, timeLeft, isRunning, isTimeUp, extraTimeUsed, timerId, completedAt };
   const snapshotRevision = useRef(0);
+  const [sessionId] = useState(() => crypto.randomUUID());
   const sendExternalSnapshot = useCallback(() => {
     const revision = ++snapshotRevision.current;
-    return emitTo('external-timer', 'schedule-update', { ...externalSnapshot.current, revision });
-  }, []);
+    return emitTo('external-timer', 'schedule-update', { ...externalSnapshot.current, revision, sessionId });
+  }, [sessionId]);
 
   const loadSchedules = useCallback(async () => {
     try {
@@ -135,6 +136,7 @@ function App() {
   };
 
   const addSchedule = (title: string, durationInSeconds: number) => {
+    if (pendingStart.current) return;
     const newId = `${title}-${durationInSeconds}-${Date.now()}`;
     const newSchedule: ScheduleItem = { title, duration: durationInSeconds, id: newId };
     const updatedSchedules = [...schedules, newSchedule];
@@ -149,6 +151,7 @@ function App() {
   };
 
   const deleteSchedule = (id: string) => {
+    if (pendingStart.current) return;
     const updatedSchedules = schedules.filter((item) => item.id !== id);
     setSchedules(updatedSchedules);
     saveSchedulesToBackend(updatedSchedules);
@@ -172,6 +175,7 @@ function App() {
   };
 
   const updateSchedule = (id: string, title: string, durationInSeconds: number) => {
+    if (pendingStart.current) return;
     const updatedSchedules = schedules.map((item) =>
       item.id === id ? { ...item, title, duration: durationInSeconds } : item
     );
@@ -189,6 +193,7 @@ function App() {
   };
 
   const reorderSchedules = (updatedSchedules: ScheduleItem[]) => {
+    if (pendingStart.current) return;
     setSchedules(updatedSchedules);
     saveSchedulesToBackend(updatedSchedules);
 
@@ -485,8 +490,9 @@ function App() {
 
   // Keep an already open display in sync when the schedule changes or is reopened.
   useEffect(() => {
-    if (!isExternalDisplay && isLoaded && isExternalTimerOpen) {
-      sendExternalSnapshot().catch(console.error);
+    if (!isExternalDisplay && isLoaded) {
+      // The external window may have survived a reload of the main window.
+      sendExternalSnapshot().catch(() => {});
     }
   }, [currentEventIndex, schedules, isLoaded, isExternalTimerOpen, isExternalDisplay, timerId, sendExternalSnapshot]);
 
@@ -517,6 +523,7 @@ function App() {
                 deleteSchedule={deleteSchedule}
                 updateSchedule={updateSchedule}
                 reorderSchedules={reorderSchedules}
+                isTimerPending={isTimerPending}
               />
             }
           />

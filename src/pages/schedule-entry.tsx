@@ -30,6 +30,7 @@ interface ScheduleEntryPageProps {
   deleteSchedule: (id: string) => void;
   updateSchedule: (id: string, title: string, durationInSeconds: number) => void;
   reorderSchedules: (updatedSchedules: ScheduleItem[]) => void;
+  isTimerPending: boolean;
 }
 
 export default function ScheduleEntryPage({
@@ -38,7 +39,8 @@ export default function ScheduleEntryPage({
   addSchedule,
   deleteSchedule,
   updateSchedule,
-  reorderSchedules
+  reorderSchedules,
+  isTimerPending,
 }: ScheduleEntryPageProps) {
   const [newTitle, setNewTitle] = useState("");
   const [newDuration, setNewDuration] = useState("");
@@ -142,7 +144,8 @@ export default function ScheduleEntryPage({
             </Card>
           )}
         </header>
-        <div className="schedule-workspace">
+        {isTimerPending && <p role="status">Please wait for the timer operation to finish before editing the service.</p>}
+        <div className="schedule-workspace" inert={isTimerPending} aria-busy={isTimerPending}>
           <section className="schedule-form-panel" aria-labelledby="add-event-heading">
             <div className="section-heading"><span className="section-index">01 / PLAN</span><h2 id="add-event-heading">Add a moment</h2><p>Set the flow for worship, prayer, teaching, and more.</p></div>
             <form onSubmit={(event) => { event.preventDefault(); handleAddSchedule(); }} className="schedule-form">
