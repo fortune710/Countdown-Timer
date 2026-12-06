@@ -18,6 +18,12 @@ interface ScheduleItem {
   id: string;
 }
 
+interface TimerUpdate {
+  timerId: string;
+  seconds: number;
+  completedAt: number | null;
+}
+
 
 function App() {
   const isExternalDisplay = window.location.pathname === '/external-timer';
@@ -47,8 +53,22 @@ function App() {
 
   //Number of seconds used after time up
   const [extraTimeUsed, setExtraTimeUsed] = useState(0);
-  const externalSnapshot = useRef({ schedules, currentEventIndex, timeLeft, isRunning, isTimeUp, extraTimeUsed });
-  externalSnapshot.current = { schedules, currentEventIndex, timeLeft, isRunning, isTimeUp, extraTimeUsed };
+  const [completedAt, setCompletedAt] = useState<number | null>(null);
+  const [timerId, setTimerId] = useState<string | null>(null);
+  const activeTimerId = useRef<string | null>(null);
+  const pendingStart = useRef(false);
+  const pendingTick = useRef<{ seconds: number; completedAt: number | null } | null>(null);
+  const previousDuringStart = useRef<{ timerId: string | null; tick: { seconds: number; completedAt: number | null } | null } | null>(null);
+  const [isTimerPending, setIsTimerPending] = useState(false);
+  const [timerError, setTimerError] = useState<string | null>(null);
+  const externalSnapshot = useRef({ schedules, currentEventIndex, timeLeft, isRunning, isTimeUp, extraTimeUsed, timerId, completedAt });
+  externalSnapshot.current = { schedules, currentEventIndex, timeLeft, isRunning, isTimeUp, extraTimeUsed, timerId, completedAt };
+  const snapshotRevision = useRef(0);
+  const [sessionId] = useState(() => crypto.randomUUID());
+  const sendExternalSnapshot = useCallback(() => {
+    const revision = ++snapshotRevision.current;
+    return emitTo('external-timer', 'schedule-update', { ...externalSnapshot.current, revision, sessionId });
+  }, [sessionId]);
 
   const loadSchedules = useCallback(async () => {
     try {
@@ -116,6 +136,7 @@ function App() {
   };
 
   const addSchedule = (title: string, durationInSeconds: number) => {
+    if (pendingStart.current) return;
     const newId = `${title}-${durationInSeconds}-${Date.now()}`;
     const newSchedule: ScheduleItem = { title, duration: durationInSeconds, id: newId };
     const updatedSchedules = [...schedules, newSchedule];
@@ -130,6 +151,7 @@ function App() {
   };
 
   const deleteSchedule = (id: string) => {
+    if (pendingStart.current) return;
     const updatedSchedules = schedules.filter((item) => item.id !== id);
     setSchedules(updatedSchedules);
     saveSchedulesToBackend(updatedSchedules);
@@ -153,6 +175,7 @@ function App() {
   };
 
   const updateSchedule = (id: string, title: string, durationInSeconds: number) => {
+    if (pendingStart.current) return;
     const updatedSchedules = schedules.map((item) =>
       item.id === id ? { ...item, title, duration: durationInSeconds } : item
     );
@@ -170,6 +193,7 @@ function App() {
   };
 
   const reorderSchedules = (updatedSchedules: ScheduleItem[]) => {
+    if (pendingStart.current) return;
     setSchedules(updatedSchedules);
     saveSchedulesToBackend(updatedSchedules);
 
@@ -191,16 +215,23 @@ function App() {
     let isMounted = true;
 
     const setupListener = async () => {
-      const unlistenFn = await listen("timer-update", (event: any) => {
+      const unlistenFn = await listen<TimerUpdate | number>("timer-update", (event) => {
         if (!isMounted) return;
 
-        const payload = event.payload;
+        const update = event.payload;
+        if (typeof update === "number") return;
+        const previousStart = previousDuringStart.current;
+        if (pendingStart.current && previousStart && update?.timerId === previousStart.timerId) {
+          previousStart.tick = { seconds: update.seconds, completedAt: update.completedAt ?? null };
+          return;
+        }
+        if (update?.timerId !== activeTimerId.current) return;
+        const payload: number = update.seconds;
+        if (pendingStart.current) {
+          pendingTick.current = { seconds: payload, completedAt: update.completedAt ?? null };
+          return;
+        }
         console.log(`Listener Raw Payload Received: ${payload}`);
-
-        // Always update the displayed time
-        setTimeLeft(payload);
-
-
 
         // Use functional updates for isRunning and isTimeUp
         // to ensure we're working with the latest state values
@@ -209,6 +240,8 @@ function App() {
 
           if (payload <= 0) {
             if (currentIsRunning) {
+              setTimeLeft(0);
+              setCompletedAt(update.completedAt ?? Date.now());
               // Timer reached 0 naturally while it was running
               console.log("Timer reached 0. Setting isTimeUp=true, isRunning=false.");
               // Set isTimeUp using its functional update form too for safety
@@ -222,6 +255,7 @@ function App() {
               return false; // Remain stopped
             }
           } else {
+            setTimeLeft(payload);
             // Payload > 0 (timer is ticking down)
             if (currentIsRunning) {
               // Timer ticking normally, ensure isTimeUp is false
@@ -257,9 +291,11 @@ function App() {
     if (isExternalDisplay) return;
     let intervalId: NodeJS.Timeout | null = null;
 
-    if (isTimeUp) {
+    if (isTimeUp && completedAt !== null) {
+      const updateOvertime = () => setExtraTimeUsed(Math.max(0, Math.floor((Date.now() - completedAt) / 1000)));
+      updateOvertime();
       intervalId = setInterval(() => {
-        setExtraTimeUsed((prevExtraTimeUsed) => prevExtraTimeUsed + 1);
+        updateOvertime();
       }, 1000);
     }
 
@@ -269,7 +305,46 @@ function App() {
         clearInterval(intervalId);
       }
     };
-  }, [isTimeUp, isExternalDisplay]);
+  }, [isTimeUp, isExternalDisplay, completedAt]);
+
+  const startMoment = useCallback(async (index: number, duration: number) => {
+    if (pendingStart.current) return;
+    pendingStart.current = true;
+    pendingTick.current = null;
+    setIsTimerPending(true);
+    setTimerError(null);
+    const previousTimerId = activeTimerId.current;
+    previousDuringStart.current = { timerId: previousTimerId, tick: null };
+    const nextTimerId = crypto.randomUUID();
+    activeTimerId.current = nextTimerId;
+    try {
+      await invoke("start_timer", { seconds: duration, timerId: nextTimerId });
+      const latestTick = pendingTick.current as { seconds: number; completedAt: number | null } | null;
+      setTimerId(nextTimerId);
+      setCurrentEventIndex(index);
+      setExtraTimeUsed(0);
+      setTimeLeft(latestTick?.seconds ?? duration);
+      setCompletedAt(latestTick?.seconds === 0 ? latestTick.completedAt ?? Date.now() : null);
+      setIsRunning(latestTick?.seconds !== 0);
+      setIsTimeUp(latestTick?.seconds === 0);
+    } catch (error) {
+      activeTimerId.current = previousTimerId;
+      const previousTick = previousDuringStart.current?.tick as { seconds: number; completedAt: number | null } | null;
+      if (previousTick) {
+        setTimeLeft(previousTick.seconds);
+        setIsRunning(previousTick.seconds > 0);
+        setIsTimeUp(previousTick.seconds === 0);
+        setCompletedAt(previousTick.seconds === 0 ? previousTick.completedAt ?? Date.now() : null);
+      }
+      console.error("Failed to start timer:", error);
+      setTimerError("Could not start the timer. Please try again.");
+    } finally {
+      pendingStart.current = false;
+      pendingTick.current = null;
+      previousDuringStart.current = null;
+      setIsTimerPending(false);
+    }
+  }, []);
 
   // Handles starting the timer for the correct event (current or next)
   const handlePlay = useCallback(() => {
@@ -286,7 +361,6 @@ function App() {
     if (isTimeUp) {
       if (currentEventIndex < schedules.length - 1) {
         eventIndexToStart = currentEventIndex + 1;
-        setCurrentEventIndex(eventIndexToStart); // Update the index state NOW
         durationToStart = schedules[eventIndexToStart]?.duration;
         console.log(`Time was up. Starting next event index: ${eventIndexToStart}`);
       } else {
@@ -308,30 +382,48 @@ function App() {
 
     if (durationToStart !== undefined && durationToStart > 0) {
       console.log(`Invoking start_timer for index ${eventIndexToStart}, duration ${durationToStart}`);
-      invoke("start_timer", { seconds: durationToStart });
-      setTimeLeft(durationToStart); // Ensure UI shows the correct starting time
-      setIsRunning(true);
-      setIsTimeUp(false); // Clear time up flag when starting
+      void startMoment(eventIndexToStart, durationToStart);
     } else {
       console.warn("Attempted to start timer with invalid duration or no schedules.");
       setIsRunning(false);
       setIsTimeUp(false);
     }
-  }, [currentEventIndex, schedules, isRunning, isTimeUp, timeLeft]); // Added dependencies
+  }, [currentEventIndex, schedules, isRunning, isTimeUp, timeLeft, startMoment]);
 
   // Reset Schedule Logic
-  const resetSchedule = useCallback(() => {
+  const resetSchedule = useCallback(async () => {
+    if (pendingStart.current) return;
     console.log("App: Resetting schedule requested");
-    invoke("reset_timer");
-    setIsRunning(false);
-    setIsTimeUp(false);
-    setCurrentEventIndex(0);
-    if (schedules.length > 0) {
-      setTimeLeft(schedules[0].duration);
-    } else {
-      setTimeLeft(0);
+    pendingStart.current = true;
+    pendingTick.current = null;
+    setIsTimerPending(true);
+    setTimerError(null);
+    try {
+      await invoke("reset_timer");
+      activeTimerId.current = null;
+      setTimerId(null);
+      setCompletedAt(null);
+      setExtraTimeUsed(0);
+      setIsRunning(false);
+      setIsTimeUp(false);
+      setCurrentEventIndex(0);
+      setTimeLeft(schedules[0]?.duration ?? 0);
+    } catch (error) {
+      const lastTick = pendingTick.current as { seconds: number; completedAt: number | null } | null;
+      if (lastTick) {
+        setTimeLeft(lastTick.seconds);
+        setIsRunning(lastTick.seconds > 0);
+        setIsTimeUp(lastTick.seconds === 0);
+        setCompletedAt(lastTick.seconds === 0 ? lastTick.completedAt ?? Date.now() : null);
+      }
+      console.error("Failed to reset timer:", error);
+      setTimerError("Could not reset the timer. Please try again.");
+    } finally {
+      pendingStart.current = false;
+      pendingTick.current = null;
+      setIsTimerPending(false);
     }
-  }, [schedules]); // Depends on schedules
+  }, [schedules]);
 
   const moveToNextEvent = useCallback(() => {
     console.log("App: moveToNextEvent called");
@@ -341,16 +433,7 @@ function App() {
 
       if (nextDuration !== undefined && nextDuration > 0) {
         console.log(`App: Moving to index ${nextIndex}`);
-        // 1. Update the index state
-        // 2. Tell the backend to start the new timer (backend handles stopping the old one)
-        invoke("reset_timer");
-        setTimeLeft(0)
-        setIsTimeUp(true);
-
-        // --- REMOVED ---
-        // setTimeLeft(nextDuration); // Let listener handle this from backend event
-        // setIsRunning(true);       // Let listener handle this from backend event
-        // setIsTimeUp(false);      // Listener handles this too
+        void startMoment(nextIndex, nextDuration);
       } else {
         console.warn(`App: Cannot move to next event, invalid duration for index ${nextIndex}`);
       }
@@ -360,7 +443,7 @@ function App() {
       alert("The final service moment is complete.");
       resetSchedule(); // Example: Reset after last event is skipped
     }
-  }, [currentEventIndex, schedules, resetSchedule]);
+  }, [currentEventIndex, schedules, resetSchedule, startMoment]);
 
   // const startTimer = (duration?: number) => {
   //   const timeStart = schedules[currentEventIndex].duration;
@@ -397,20 +480,21 @@ function App() {
     if (isExternalDisplay) return;
     let isMounted = true;
     const listener = listen('external-timer-ready', () => {
-      if (isMounted) emitTo('external-timer', 'schedule-update', externalSnapshot.current).catch(console.error);
+      if (isMounted) sendExternalSnapshot().catch(console.error);
     });
     return () => {
       isMounted = false;
       listener.then(unlisten => unlisten());
     };
-  }, [isExternalDisplay]);
+  }, [isExternalDisplay, sendExternalSnapshot]);
 
   // Keep an already open display in sync when the schedule changes or is reopened.
   useEffect(() => {
-    if (!isExternalDisplay && isLoaded && isExternalTimerOpen) {
-      emitTo('external-timer', 'schedule-update', externalSnapshot.current).catch(console.error);
+    if (!isExternalDisplay && isLoaded) {
+      // The external window may have survived a reload of the main window.
+      sendExternalSnapshot().catch(() => {});
     }
-  }, [currentEventIndex, schedules, isLoaded, isExternalTimerOpen, isExternalDisplay]);
+  }, [currentEventIndex, schedules, isLoaded, isExternalTimerOpen, isExternalDisplay, timerId, sendExternalSnapshot]);
 
 
   // If this is the external timer window, render only the external display
@@ -439,6 +523,7 @@ function App() {
                 deleteSchedule={deleteSchedule}
                 updateSchedule={updateSchedule}
                 reorderSchedules={reorderSchedules}
+                isTimerPending={isTimerPending}
               />
             }
           />
@@ -458,6 +543,8 @@ function App() {
                 moveToNextEvent={moveToNextEvent}
                 isExternalTimerOpen={isExternalTimerOpen}
                 onExternalTimerChange={setIsExternalTimerOpen}
+                timerError={timerError}
+                isTimerPending={isTimerPending}
               />
             }
           />
