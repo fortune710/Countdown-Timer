@@ -3,15 +3,14 @@
 
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::fs;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 use lazy_static::lazy_static; // Import lazy_static
 use serde::Serialize;
 
-// Use Arc and Mutex to safely share the stop signal between threads
 lazy_static! {
-    static ref STOP_TIMER: Arc<Mutex<bool>> = Arc::new(Mutex::new(false));
+    static ref TIMER_GENERATION: Mutex<u64> = Mutex::new(0);
 }
 
 #[derive(Serialize)]
@@ -23,13 +22,17 @@ struct MonitorInfo {
     height: u32,
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TimerUpdate {
+    timer_id: String,
+    seconds: u32,
+    completed_at: Option<u64>,
+}
+
 fn stop_running_timer_internal() {
-    // Set the stop signal to true to stop any running timer thread
-    { // Scope the lock guard
-        let mut stop_timer = STOP_TIMER.lock().unwrap();
-        *stop_timer = true;
-        println!("Rust: Set STOP_TIMER to true (internal stop)"); // Log flag set
-    } // Lock released here
+    let mut generation = TIMER_GENERATION.lock().unwrap();
+    *generation = generation.wrapping_add(1);
 }
 
 #[tauri::command]
@@ -116,35 +119,27 @@ async fn close_external_timer(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn start_timer(app: tauri::AppHandle, seconds: u32) {
-    // Before starting a new timer, ensure any existing timer is stopped
-    stop_running_timer_internal(); // Use the internal stop function
-
-    // Set the stop signal to false at the start of the new timer
-    {
-        let mut stop_timer = STOP_TIMER.lock().unwrap();
-        *stop_timer = false;
-        println!("Rust: Set STOP_TIMER to false (for new timer)");
-    }
-
-    let stop_signal = STOP_TIMER.clone(); // Clone the Arc for the thread
+fn start_timer(app: tauri::AppHandle, seconds: u32, timer_id: String) {
+    let timer_generation = {
+        let mut generation = TIMER_GENERATION.lock().unwrap();
+        *generation = generation.wrapping_add(1);
+        *generation
+    };
 
     thread::spawn(move || {
         println!("Rust: Timer thread started for {} seconds", seconds);
         for i in (0..=seconds).rev() {
-            // Check if the stop signal is true before emitting the event
-            if *stop_signal.lock().unwrap() {
-                println!("Timer stopped");
-                break;
-            }
-
-            // Emit to ALL windows (main + external timer)
-            app.emit("timer-update", i).unwrap();
-
-            // Check stop signal *again* before sleeping to exit faster if stopped
-            if *stop_signal.lock().unwrap() {
-                println!("Rust: Stop signal received before sleep, breaking loop early");
-                break;
+            {
+                let generation = TIMER_GENERATION.lock().unwrap();
+                if *generation != timer_generation {
+                    break;
+                }
+                let completed_at = if i == 0 {
+                    Some(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64)
+                } else {
+                    None
+                };
+                app.emit("timer-update", TimerUpdate { timer_id: timer_id.clone(), seconds: i, completed_at }).unwrap();
             }
 
             thread::sleep(Duration::from_secs(1));
@@ -153,21 +148,15 @@ fn start_timer(app: tauri::AppHandle, seconds: u32) {
 }
 
 #[tauri::command]
-fn reset_timer(app: tauri::AppHandle) {
-    reset_timer_internal(&app);
+fn reset_timer() {
+    reset_timer_internal();
 }
 
 // Internal function to reset the timer logic
-fn reset_timer_internal(app: &tauri::AppHandle) {
+fn reset_timer_internal() {
     // Set the stop signal to true to stop any running timer
     stop_running_timer_internal(); // Use the internal stop
 
-    // Set the stop signal to true to stop any running timer
-    let mut stop_timer = STOP_TIMER.lock().unwrap();
-    *stop_timer = true;
-
-    // Emit to ALL windows
-    app.emit("timer-update", 0).unwrap();
 }
 
 
